@@ -1,19 +1,26 @@
-/* wechat_tray_watch.c -- notify when the WeChat tray icon starts blinking.
+/* wechat_tray_watch.c -- show unread previews while the WeChat tray icon blinks.
  *
  * WeChat's StatusNotifierItem emits NewIcon every 500ms while there are unread
  * messages, alternating between two pixmaps (measured on wechat-universal
  * 4.1.1.7). "Blinking" is therefore >= min_updates icon updates within `quiet`
- * seconds, and only the idle -> blinking edge produces a notification.
+ * seconds, and only the idle -> blinking edge starts a DB reader.
  *
  * Event driven: the burst timer is armed only while icon updates arrive, so an
  * idle daemon gets no timer wakeups at all.
  */
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <systemd/sd-bus.h>
 #include <systemd/sd-event.h>
@@ -25,12 +32,22 @@
 #define WATCHER_IFACE "org.kde.StatusNotifierWatcher"
 #define NOTIFY_SVC "org.freedesktop.Notifications"
 #define NOTIFY_PATH "/org/freedesktop/Notifications"
+#define AVATAR_SIDE 64
+#define AVATAR_BYTES (AVATAR_SIDE * AVATAR_SIDE * 4)
+
+typedef struct open_notification {
+        struct open_notification *next;
+        uint32_t id;
+        char chat[];
+} open_notification;
 
 typedef struct {
         sd_bus *bus;
         sd_event *loop;
 
         sd_event_source *quiet_timer;
+        sd_event_source *preview_io;
+        sd_event_source *preview_child;
         sd_bus_slot *slot_registered;   /* StatusNotifierItemRegistered */
         sd_bus_slot *slot_unregistered; /* StatusNotifierItemUnregistered */
         sd_bus_slot *slot_owner_changed;
@@ -48,13 +65,15 @@ typedef struct {
         unsigned burst;
 
         bool blinking;
-        unsigned notify_id;             /* replaces_id for the open notification */
+        open_notification *notifications;
 
         const char *item_id;
         const char *summary;
         const char *body;
         const char *icon;
+        const char *wxcli;
         bool debug;
+        bool probe_only;
 } watcher;
 
 static void logmsg(const char *fmt, ...)
@@ -79,8 +98,25 @@ static bool streq(const char *a, const char *b)
         return a && b && strcmp(a, b) == 0;
 }
 
+static void stop_preview_watch(watcher *w)
+{
+        w->preview_io = sd_event_source_unref(w->preview_io);
+        w->preview_child = sd_event_source_unref(w->preview_child);
+}
+
+static void clear_notifications(watcher *w)
+{
+        while (w->notifications) {
+                open_notification *n = w->notifications;
+
+                w->notifications = n->next;
+                free(n);
+        }
+}
+
 static void unwatch(watcher *w)
 {
+        stop_preview_watch(w);
         w->slot_icon = sd_bus_slot_unref(w->slot_icon);
         w->slot_attention = sd_bus_slot_unref(w->slot_attention);
         w->slot_status = sd_bus_slot_unref(w->slot_status);
@@ -89,56 +125,70 @@ static void unwatch(watcher *w)
         w->service = w->path = NULL;
         w->blinking = false;
         w->burst = 0;
-        w->notify_id = 0;
+        clear_notifications(w);
 }
 
 /* ---- notification --------------------------------------------------------- */
 
-static void send_notification(watcher *w)
+static int append_hints(sd_bus_message *m, const char *rgba)
 {
-        sd_bus_error err = SD_BUS_ERROR_NULL;
+        int r;
+
+        if ((r = sd_bus_message_open_container(m, 'a', "{sv}")) < 0 ||
+            (r = sd_bus_message_append(m, "{sv}{sv}", "urgency", "y", 1, "transient", "b", 1)) < 0)
+                return r;
+        if (rgba) {
+                if ((r = sd_bus_message_open_container(m, 'e', "sv")) < 0 ||
+                    (r = sd_bus_message_append(m, "s", "image-data")) < 0 ||
+                    (r = sd_bus_message_open_container(m, 'v', "(iiibiiay)")) < 0 ||
+                    (r = sd_bus_message_open_container(m, 'r', "iiibiiay")) < 0 ||
+                    (r = sd_bus_message_append(m, "iiibii", AVATAR_SIDE, AVATAR_SIDE,
+                                               AVATAR_SIDE * 4, 1, 8, 4)) < 0 ||
+                    (r = sd_bus_message_append_array(m, 'y', rgba, AVATAR_BYTES)) < 0 ||
+                    (r = sd_bus_message_close_container(m)) < 0 ||
+                    (r = sd_bus_message_close_container(m)) < 0 ||
+                    (r = sd_bus_message_close_container(m)) < 0)
+                        return r;
+        }
+        return sd_bus_message_close_container(m);
+}
+
+static void send_notification(watcher *w, const char *chat, const char *title,
+                              const char *body, const char *rgba)
+{
         sd_bus_message *m = NULL, *reply = NULL;
+        open_notification *n = w->notifications;
         uint32_t id;
         int r;
 
+        while (n && !streq(n->chat, chat))
+                n = n->next;
         r = sd_bus_message_new_method_call(w->bus, &m, NOTIFY_SVC, NOTIFY_PATH, NOTIFY_SVC, "Notify");
         if (r < 0)
                 goto fail;
-
-        r = sd_bus_message_append(m, "susss", "wechat-tray-watch", w->notify_id, w->icon,
-                                  w->summary, w->body);
-        if (r < 0)
+        if ((r = sd_bus_message_append(m, "susssas", "wechat-tray-watch", n ? n->id : 0,
+                                       w->icon, title, body, 2, "default", "打开微信")) < 0 ||
+            (r = append_hints(m, rgba)) < 0 ||
+            (r = sd_bus_message_append(m, "i", -1)) < 0 ||
+            (r = sd_bus_call(w->bus, m, 1000000, NULL, &reply)) < 0 ||
+            (r = sd_bus_message_read(reply, "u", &id)) < 0)
                 goto fail;
-
-        /* actions: flat string array, alternating key/label */
-        sd_bus_message_open_container(m, 'a', "s");
-        sd_bus_message_append(m, "s", "default");
-        sd_bus_message_append(m, "s", "打开微信");
-        sd_bus_message_close_container(m);
-
-        sd_bus_message_open_container(m, 'a', "{sv}");
-        sd_bus_message_open_container(m, 'e', "sv");
-        sd_bus_message_append(m, "s", "urgency");
-        sd_bus_message_open_container(m, 'v', "y");
-        sd_bus_message_append(m, "y", 1);
-        sd_bus_message_close_container(m);
-        sd_bus_message_close_container(m);
-        sd_bus_message_close_container(m);
-
-        sd_bus_message_append(m, "i", -1);
-
-        r = sd_bus_call(w->bus, m, 0, &err, &reply);
-        if (r < 0)
-                goto fail;
-
-        if (sd_bus_message_read(reply, "u", &id) >= 0)
-                w->notify_id = id;
+        if (r > 0) {
+                if (!n) {
+                        n = malloc(sizeof(*n) + strlen(chat) + 1);
+                        if (!n)
+                                goto out;
+                        strcpy(n->chat, chat);
+                        n->next = w->notifications;
+                        w->notifications = n;
+                }
+                n->id = id;
+        }
         goto out;
 
 fail:
-        logmsg("notify failed: %s", err.message ? err.message : strerror(-r));
+        logmsg("notify failed: %s", strerror(-r));
 out:
-        sd_bus_error_free(&err);
         sd_bus_message_unref(m);
         sd_bus_message_unref(reply);
 }
@@ -146,13 +196,16 @@ out:
 static int on_action_invoked(sd_bus_message *m, void *userdata, sd_bus_error *ret_error)
 {
         watcher *w = userdata;
+        open_notification *n = w->notifications;
         const char *action = NULL;
         uint32_t id;
 
         (void)ret_error;
         if (sd_bus_message_read(m, "us", &id, &action) < 0)
                 return 0;
-        if (!w->service || id != w->notify_id || !streq(action, "default"))
+        while (n && n->id != id)
+                n = n->next;
+        if (!w->service || !n || !streq(action, "default"))
                 return 0;
 
         if (sd_bus_call_method(w->bus, w->service, w->path, SNI_IFACE, "Activate", NULL, NULL,
@@ -166,14 +219,119 @@ static int on_action_invoked(sd_bus_message *m, void *userdata, sd_bus_error *re
 static int on_notification_closed(sd_bus_message *m, void *userdata, sd_bus_error *ret_error)
 {
         watcher *w = userdata;
+        open_notification **p = &w->notifications;
         uint32_t id, reason;
 
         (void)ret_error;
         if (sd_bus_message_read(m, "uu", &id, &reason) < 0)
                 return 0;
-        if (id == w->notify_id)
-                w->notify_id = 0;
+        while (*p && (*p)->id != id)
+                p = &(*p)->next;
+        if (*p) {
+                open_notification *n = *p;
+
+                *p = n->next;
+                free(n);
+        }
         return 0;
+}
+
+/* ---- preview subprocess --------------------------------------------------- */
+
+static int on_preview_packet(sd_event_source *s, int fd, uint32_t events, void *userdata)
+{
+        watcher *w = userdata;
+        char packet[AVATAR_BYTES + 8192];
+        const char *fields[3], *p = packet;
+        ssize_t len;
+
+        (void)s;
+        (void)events;
+        len = recv(fd, packet, sizeof(packet), MSG_DONTWAIT | MSG_TRUNC);
+        if (len < 0 && (errno == EAGAIN || errno == EINTR))
+                return 0;
+        if (len <= 0) {
+                w->preview_io = sd_event_source_unref(w->preview_io);
+                return 0;
+        }
+        if (!w->blinking || (size_t)len > sizeof(packet))
+                return 0;
+
+        /* wxcli sends chat, title, and body as NUL-ended strings, followed by optional RGBA. */
+        const char *end = packet + len;
+        for (size_t i = 0; i < 3; i++) {
+                const char *nul = memchr(p, '\0', (size_t)(end - p));
+
+                if (!nul)
+                        return 0;
+                fields[i] = p;
+                p = nul + 1;
+        }
+        if (p == end || end - p == AVATAR_BYTES)
+                send_notification(w, fields[0], fields[1], fields[2], p == end ? NULL : p);
+        return 0;
+}
+
+static int on_preview_exit(sd_event_source *s, const siginfo_t *info, void *userdata)
+{
+        watcher *w = userdata;
+
+        (void)s;
+        if (info->si_code != CLD_EXITED || info->si_status != 0)
+                logmsg("preview reader failed (status %d)", info->si_status);
+        else if (w->debug)
+                logmsg("preview reader finished");
+        w->preview_child = sd_event_source_unref(w->preview_child);
+        return 0;
+}
+
+static void start_preview_watch(watcher *w)
+{
+        int fds[2], r;
+        pid_t pid;
+
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) < 0) {
+                logmsg("cannot open preview socket: %s", strerror(errno));
+                return;
+        }
+        pid = fork();
+        if (pid == 0) {
+                sigset_t mask;
+
+                sigemptyset(&mask);
+                sigprocmask(SIG_SETMASK, &mask, NULL);
+                r = fds[1] == STDOUT_FILENO ? fcntl(fds[1], F_SETFD, 0)
+                                             : dup2(fds[1], STDOUT_FILENO);
+                if (r < 0)
+                        _exit(127);
+                execlp("bwrap", "bwrap", "--die-with-parent", "--new-session", "--unshare-net",
+                       "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                       "--setenv", "PYTHONDONTWRITEBYTECODE", "1", "--",
+                       w->wxcli, "preview-watch", (char *)NULL);
+                _exit(127);
+        }
+        r = pid < 0 ? -errno : 0;
+        close(fds[1]);
+        if (r < 0)
+                goto fail;
+        if ((r = sd_event_add_child(w->loop, &w->preview_child, pid, WEXITED, on_preview_exit, w)) < 0 ||
+            (r = sd_event_source_set_child_process_own(w->preview_child, 1)) < 0) {
+                w->preview_child = sd_event_source_unref(w->preview_child);
+                kill(pid, SIGKILL);
+                while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+                        ;
+                goto fail;
+        }
+        if ((r = sd_event_add_io(w->loop, &w->preview_io, fds[0], EPOLLIN, on_preview_packet, w)) < 0 ||
+            (r = sd_event_source_set_io_fd_own(w->preview_io, 1)) < 0) {
+                stop_preview_watch(w);
+                goto fail;
+        }
+        return;
+
+fail:
+        close(fds[0]);
+        logmsg("cannot start preview reader: %s", strerror(-r));
 }
 
 /* ---- blink detection ------------------------------------------------------ */
@@ -188,6 +346,7 @@ static int on_quiet(sd_event_source *s, uint64_t usec, void *userdata)
                 logmsg("blinking stopped");
         w->blinking = false;
         w->burst = 0;
+        stop_preview_watch(w);
         return 0;
 }
 
@@ -208,7 +367,8 @@ static void burst_update(watcher *w)
         if (!w->blinking && w->burst >= w->min_updates) {
                 w->blinking = true;
                 logmsg("blinking started");
-                send_notification(w);
+                if (!w->probe_only)
+                        start_preview_watch(w);
         } else if (w->debug) {
                 logmsg("icon update (blinking=%s)", w->blinking ? "true" : "false");
         }
@@ -371,6 +531,8 @@ static int on_owner_changed(sd_bus_message *m, void *userdata, sd_bus_error *ret
         (void)ret_error;
         if (sd_bus_message_read(m, "sss", &name, &old_owner, &new_owner) < 0)
                 return 0;
+        if (old_owner[0] && streq(name, NOTIFY_SVC))
+                clear_notifications(w);
         if (w->service && new_owner[0] == '\0' && streq(name, w->service)) {
                 logmsg("owner vanished: %s", name);
                 unwatch(w);
@@ -387,11 +549,12 @@ static void usage(FILE *f)
                 "  --item-id ID        StatusNotifierItem Id to watch (default: wechat)\n"
                 "  --quiet SECS        silence that ends a blink burst (default: 1.5)\n"
                 "  --min-updates N     icon updates that count as blinking (default: 2)\n"
-                "  --summary TEXT      notification title (default: 微信通知)\n"
-                "  --body TEXT         notification body (default: 收到新的微信消息)\n"
+                "  --wxcli PATH        wxcli executable (default: wxcli on PATH)\n"
+                "  --summary TEXT      --test title (default: 微信通知)\n"
+                "  --body TEXT         --test body (default: 收到新的微信消息)\n"
                 "  --icon NAME|PATH    icon name or absolute PNG (default: wechat-universal)\n"
                 "  --debug             log every icon update\n"
-                "  --probe SECS        observe for N seconds, then exit\n"
+                "  --probe SECS        observe for N seconds without reading the DB or notifying\n"
                 "  --test              send one notification and exit\n");
 }
 
@@ -412,8 +575,10 @@ int main(int argc, char *argv[])
                 .summary = "微信通知",
                 .body = "收到新的微信消息",
                 .icon = "wechat-universal",
+                .wxcli = "wxcli",
         };
         double probe = 0;
+        sigset_t mask;
         uint64_t now;
         int r;
 
@@ -437,6 +602,9 @@ int main(int argc, char *argv[])
                 } else if (!strcmp(arg, "--min-updates") && val) {
                         w.min_updates = (unsigned) strtoul(val, NULL, 10);
                         i++;
+                } else if (!strcmp(arg, "--wxcli") && val) {
+                        w.wxcli = val;
+                        i++;
                 } else if (!strcmp(arg, "--summary") && val) {
                         w.summary = val;
                         i++;
@@ -456,6 +624,14 @@ int main(int argc, char *argv[])
         }
         if (w.min_updates == 0)
                 w.min_updates = 1;
+        w.probe_only = probe > 0;
+
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGCHLD);
+        if (sigprocmask(SIG_BLOCK, &mask, NULL) < 0) {
+                logmsg("cannot block SIGCHLD: %s", strerror(errno));
+                return 1;
+        }
 
         r = sd_event_new(&w.loop);
         if (r < 0) {
@@ -470,8 +646,9 @@ int main(int argc, char *argv[])
         sd_bus_attach_event(w.bus, w.loop, SD_EVENT_PRIORITY_NORMAL);
 
         if (probe < 0) { /* --test */
-                send_notification(&w);
-                return 0;
+                send_notification(&w, "", w.summary, w.body, NULL);
+                r = 0;
+                goto out;
         }
 
         sd_event_add_time(w.loop, &w.quiet_timer, CLOCK_MONOTONIC, 0, 0, on_quiet, &w);
@@ -502,6 +679,7 @@ int main(int argc, char *argv[])
         if (r < 0)
                 logmsg("event loop failed: %s", strerror(-r));
 
+out:
         unwatch(&w);
         w.quiet_timer = sd_event_source_unref(w.quiet_timer);
         w.slot_registered = sd_bus_slot_unref(w.slot_registered);
