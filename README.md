@@ -2,9 +2,17 @@
 
 [![ci](https://github.com/Young-Lord/wechat-tray-watch/actions/workflows/ci.yml/badge.svg)](https://github.com/Young-Lord/wechat-tray-watch/actions/workflows/ci.yml)
 
-Sends a desktop notification the moment the WeChat tray icon starts blinking
-(i.e. when there are unread messages), and only on that transition:
-idle → blinking notifies once, blinking → idle stays silent.
+Shows desktop previews for new unread WeChat messages when the tray icon starts
+blinking. The edge starts a read-only `wxcli` worker that polls immediately and
+then every 10 seconds. It exits when blinking stops or after 10 polls, whichever
+comes first, and won't start again until the next blink burst.
+
+Each poll shows at most one preview per unmuted chat. Private chats use the
+contact remark or nickname; group chats use the group name. Images and voice
+messages use placeholders. Avatars come from the local cache, with the WeChat
+icon as fallback. The worker reads only recent sessions (with 10 seconds of
+lookback at startup) and remembers what's shown only for that burst. There is
+no generic notification if a blink yields no qualifying message.
 
 ## How detection works
 
@@ -23,6 +31,10 @@ seconds" as blinking. The service name is discovered through
 
 - KDE Plasma with a StatusNotifierItem-based tray
 - C build: `gcc` or `clang` + `pkg-config` + libsystemd (headers ship with the `systemd` package)
+- Runtime previews: [wxcli](https://github.com/Young-Lord/wxcli) with
+  `preview-watch` on `PATH`. Install the `previews` extra for avatars:
+  `uv tool install --reinstall '/path/to/wxcli[previews]'`. Use your existing
+  wxcli account/key configuration.
 
 ## Build and run
 
@@ -30,18 +42,17 @@ seconds" as blinking. The service name is discovered through
 make                                   # builds ./wechat_tray_watch (sd-bus, ~27 KB)
 ./wechat_tray_watch                    # run in foreground
 ./wechat_tray_watch --debug            # log every icon update
-./wechat_tray_watch --probe 10         # observe for 10s, then exit
-./wechat_tray_watch --test             # send one notification and exit
+./wechat_tray_watch --probe 10         # observe for 10s without reading or notifying
 ```
 
-The daemon is fully event driven: the burst timer is armed only while icon
-updates arrive, so an idle process never wakes up. Measured idle cost on
-Plasma 6.8/Wayland: RSS ~3.3 MB, 1 thread, 7 fds, 0 CPU ticks over 30 s.
+The daemon is event driven: there is no DB reader or polling when idle. It
+launches `wxcli preview-watch` directly. Previews and avatar pixels stay in
+memory; the daemon requests transient notifications from KDE.
 
 Knobs: `--item-id wechat`, `--quiet 1.5`, `--min-updates 2`,
-`--summary 微信通知`, `--body "收到新的微信消息"`, `--icon wechat-universal`
-(icon name or absolute PNG path). Clicking the notification activates the WeChat
-tray item; a repeat blink updates the still-open notification instead of stacking.
+`--wxcli /path/to/wxcli`, `--icon wechat-universal` (icon name or absolute PNG
+path). Clicking a preview activates the WeChat tray item; a new preview
+updates that chat's still-open notification instead of stacking.
 
 ## Install as user service
 
